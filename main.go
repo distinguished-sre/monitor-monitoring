@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -69,7 +70,7 @@ func (e Endpoint) GetIdentifier() string {
 		if e.Address != "" {
 			return fmt.Sprintf("tcp://%s", e.Address)
 		}
-		return fmt.Sprintf("tcp://%s:%d", e.Host, e.Port)
+		return "tcp://" + net.JoinHostPort(e.Host, strconv.Itoa(e.Port))
 	default:
 		return e.URL
 	}
@@ -123,13 +124,13 @@ func (w *WebhookNotifier) Send(ctx context.Context, message string) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := w.httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -148,6 +149,16 @@ func (w *WebhookNotifier) Send(ctx context.Context, message string) error {
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// redactURLError drops the request URL from *url.Error, since webhook URLs
+// and the Telegram bot token embedded in the URL are secrets.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
 }
 
 func (w *WebhookNotifier) Name() string { return w.name }
@@ -192,16 +203,23 @@ func loadConfig() (*Config, error) {
 			fieldVal.SetString(envVal)
 		case reflect.Int, reflect.Int64:
 			if field.Type == reflect.TypeOf(time.Duration(0)) {
-				if d, err := time.ParseDuration(envVal); err == nil {
-					fieldVal.SetInt(int64(d))
+				d, err := time.ParseDuration(envVal)
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", envKey, err)
 				}
+				fieldVal.SetInt(int64(d))
 			} else {
-				var n int
-				if _, err := fmt.Sscanf(envVal, "%d", &n); err == nil && n > 0 {
-					fieldVal.SetInt(int64(n))
+				n, err := strconv.ParseInt(envVal, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", envKey, err)
 				}
+				fieldVal.SetInt(n)
 			}
 		}
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 
 	if cfg.Hostname == "" {
@@ -221,12 +239,50 @@ func loadConfig() (*Config, error) {
 	var yamlCfg struct {
 		Endpoints []Endpoint `yaml:"endpoints"`
 	}
-	if err := yaml.Unmarshal(data, &yamlCfg); err != nil {
-		return nil, err
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&yamlCfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: %w", cfg.ConfigPath, err)
 	}
 	cfg.Endpoints = yamlCfg.Endpoints
 
 	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	durations := []struct {
+		name  string
+		value time.Duration
+		min   time.Duration
+	}{
+		{"CHECK_INTERVAL", c.CheckInterval, time.Millisecond},
+		{"REQUEST_TIMEOUT", c.RequestTimeout, time.Millisecond},
+		{"RETRY_DELAY", c.RetryDelay, 0},
+		{"NOTIFY_BATCH_WINDOW", c.NotifyBatchWindow, 0},
+		{"DNS_TIMEOUT", c.DNSTimeout, time.Millisecond},
+		{"TCP_TIMEOUT", c.TCPTimeout, time.Millisecond},
+	}
+	for _, d := range durations {
+		if d.value < d.min {
+			return fmt.Errorf("%s must be at least %s", d.name, d.min)
+		}
+	}
+
+	ints := []struct {
+		name  string
+		value int64
+	}{
+		{"FAILURE_THRESHOLD", int64(c.FailureThreshold)},
+		{"MAX_BATCH_SIZE", int64(c.MaxBatchSize)},
+		{"MAX_CONCURRENT_CHECKS", int64(c.MaxConcurrentChecks)},
+		{"MAX_RESPONSE_BODY_SIZE", c.MaxResponseBodySize},
+	}
+	for _, i := range ints {
+		if i.value < 1 {
+			return fmt.Errorf("%s must be positive", i.name)
+		}
+	}
+	return nil
 }
 
 func validateEndpoint(ep *Endpoint) error {
@@ -247,6 +303,9 @@ func validateEndpoint(ep *Endpoint) error {
 		if ep.Method != "" {
 			ep.Method = strings.ToUpper(ep.Method)
 		}
+		if ep.ExpectedStatus != 0 && (ep.ExpectedStatus < 100 || ep.ExpectedStatus > 599) {
+			return errors.New("invalid expected_status")
+		}
 
 	case "dns":
 		if ep.Host == "" || ep.RecordType == "" {
@@ -263,7 +322,9 @@ func validateEndpoint(ep *Endpoint) error {
 			if ep.Host == "" || ep.Port <= 0 || ep.Port > 65535 {
 				return errors.New("valid address or host:port required")
 			}
-			ep.Address = fmt.Sprintf("%s:%d", ep.Host, ep.Port)
+			ep.Address = net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
+		} else if host, port, err := net.SplitHostPort(ep.Address); err != nil || host == "" || port == "" {
+			return errors.New("address must be host:port")
 		}
 
 	default:
@@ -426,11 +487,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	seen := make(map[string]struct{}, len(cfg.Endpoints))
 	for i := range cfg.Endpoints {
 		if err := validateEndpoint(&cfg.Endpoints[i]); err != nil {
 			slog.Error("endpoint validation failed", "index", i, "error", err)
 			os.Exit(1)
 		}
+		id := cfg.Endpoints[i].GetIdentifier()
+		if _, dup := seen[id]; dup {
+			slog.Error("duplicate endpoint", "index", i, "endpoint", id)
+			os.Exit(1)
+		}
+		seen[id] = struct{}{}
 	}
 
 	slog.Info("configuration loaded",
@@ -490,7 +558,7 @@ func main() {
 	go monitor.sendLifecycleNotification(ctx, notifiers, true)
 
 	monitor.wg.Add(1)
-	go monitor.notificationWorker(ctx, notifiers)
+	go monitor.notificationWorker(context.WithoutCancel(ctx), notifiers)
 
 	ticker := time.NewTicker(cfg.CheckInterval)
 	defer ticker.Stop()
@@ -575,10 +643,23 @@ func (m *Monitor) checkService(ctx context.Context, ep Endpoint) {
 			return
 		default:
 		}
-		time.Sleep(m.config.RetryDelay)
+		retryTimer := time.NewTimer(m.config.RetryDelay)
+		select {
+		case <-retryTimer.C:
+		case <-ctx.Done():
+			retryTimer.Stop()
+			return
+		case <-m.shutdown:
+			retryTimer.Stop()
+			return
+		}
 		success = m.performCheck(ctx, ep)
 	}
 
+	// A check interrupted by shutdown says nothing about the endpoint.
+	if !success && ctx.Err() != nil {
+		return
+	}
 	m.updateState(ep.GetIdentifier(), success)
 }
 
@@ -622,16 +703,21 @@ func (m *Monitor) checkDNS(ctx context.Context, ep Endpoint) bool {
 		}
 	}
 
-	if ep.Expected != "" {
-		for _, record := range recordsBuf {
-			if record == ep.Expected {
+	return ep.Expected == "" || dnsRecordMatches(recordsBuf, ep.Expected)
+}
+
+func dnsRecordMatches(records []string, expected string) bool {
+	expectedIP := net.ParseIP(expected)
+	for _, record := range records {
+		if expectedIP != nil {
+			if ip := net.ParseIP(record); ip != nil && ip.Equal(expectedIP) {
 				return true
 			}
+		} else if strings.EqualFold(record, expected) {
+			return true
 		}
-		return false
 	}
-
-	return true
+	return false
 }
 
 func (m *Monitor) checkTCP(ctx context.Context, ep Endpoint) bool {
@@ -660,6 +746,10 @@ func (m *Monitor) checkHTTP(ctx context.Context, ep Endpoint) bool {
 	}
 
 	for k, v := range ep.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 
@@ -683,6 +773,17 @@ func (m *Monitor) checkHTTP(ctx context.Context, ep Endpoint) bool {
 	return resp.StatusCode == expectedStatus
 }
 
+func (m *Monitor) enqueue(event *NotifyEvent) {
+	select {
+	case m.notifyQueue <- event:
+	case <-m.shutdown:
+		notifyEventPool.Put(event)
+	default:
+		slog.Warn("notification queue full, event dropped", "endpoint", event.endpoint, "down", event.isDown)
+		notifyEventPool.Put(event)
+	}
+}
+
 func (m *Monitor) updateState(identifier string, success bool) {
 	val, ok := m.states.Load(identifier)
 	if !ok {
@@ -703,13 +804,7 @@ func (m *Monitor) updateState(identifier string, success bool) {
 			event.timestamp = now
 			event.failTime = state.firstFailTime
 
-			select {
-			case m.notifyQueue <- event:
-			case <-m.shutdown:
-				notifyEventPool.Put(event)
-			default:
-				notifyEventPool.Put(event)
-			}
+			m.enqueue(event)
 			state.isDown = false
 			state.consecutiveFails = 0
 			state.firstFailTime = time.Time{}
@@ -731,13 +826,7 @@ func (m *Monitor) updateState(identifier string, success bool) {
 			event.timestamp = now
 			event.failTime = state.firstFailTime
 
-			select {
-			case m.notifyQueue <- event:
-			case <-m.shutdown:
-				notifyEventPool.Put(event)
-			default:
-				notifyEventPool.Put(event)
-			}
+			m.enqueue(event)
 		}
 	}
 }
@@ -782,10 +871,6 @@ func (m *Monitor) notificationWorker(ctx context.Context, notifiers []Notifier) 
 
 		case <-timer.C:
 			flush()
-
-		case <-ctx.Done():
-			flush()
-			return
 		}
 	}
 }
@@ -814,9 +899,9 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 	if len(downServices) > 0 {
 		sb.WriteString("*Services DOWN:*\n")
 		for _, e := range downServices {
-			sb.WriteString("- ")
-			sb.WriteString(e.endpoint)
-			sb.WriteString("\n  Failed at: ")
+			sb.WriteString("- `")
+			sb.WriteString(strings.ReplaceAll(e.endpoint, "`", "'"))
+			sb.WriteString("`\n  Failed at: ")
 			sb.WriteString(e.failTime.Format("2006-01-02 15:04:05"))
 			sb.WriteString("\n")
 		}
@@ -828,10 +913,10 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 		}
 		sb.WriteString("*Services RECOVERED:*\n")
 		for _, e := range upServices {
-			duration := time.Since(e.failTime).Round(time.Second)
-			sb.WriteString("- ")
-			sb.WriteString(e.endpoint)
-			sb.WriteString("\n  Downtime: ")
+			duration := e.timestamp.Sub(e.failTime).Round(time.Second)
+			sb.WriteString("- `")
+			sb.WriteString(strings.ReplaceAll(e.endpoint, "`", "'"))
+			sb.WriteString("`\n  Downtime: ")
 			sb.WriteString(duration.String())
 			sb.WriteString("\n")
 		}

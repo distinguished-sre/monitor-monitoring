@@ -9,9 +9,17 @@ Lightweight monitoring tool. Checks HTTP/HTTPS endpoints, DNS records, and TCP p
 - **Batch notifications** — anti-spam window groups events before sending
 - **Fallback notifier** — secondary channel if primary fails
 - **Graceful shutdown** — SIGTERM flushes pending notifications and sends shutdown alert
-- **12-factor config** — all settings via environment variables
+- **12-factor config** — settings via environment variables, endpoints in YAML
 
 ## Quick Start
+
+Install with Go:
+
+```bash
+go install github.com/distinguished-sre/monitor-monitoring@latest
+```
+
+Or build from source:
 
 ```bash
 git clone https://github.com/distinguished-sre/monitor-monitoring.git
@@ -75,6 +83,8 @@ export SLACK_WEBHOOK_URL="..."
 | `CONFIG_PATH` | `config.yaml` | Path to YAML config file |
 | `MONITOR_HOSTNAME` | _(auto)_ | Hostname shown in notifications |
 
+Invalid values, unknown YAML keys, and duplicate endpoints stop startup with an error.
+
 ## YAML Configuration
 
 ### HTTP/HTTPS
@@ -119,7 +129,7 @@ endpoints:
 ## Docker
 
 ```dockerfile
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 WORKDIR /app
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o monitor-monitoring .

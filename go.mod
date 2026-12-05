@@ -1,4 +1,4 @@
-module github.com/eabykov/monitor-monitoring
+module github.com/distinguished-sre/monitor-monitoring
 
 go 1.27
 
