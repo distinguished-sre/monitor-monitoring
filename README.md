@@ -83,6 +83,8 @@ export SLACK_WEBHOOK_URL="..."
 | `CONFIG_PATH` | `config.yaml` | Path to YAML config file |
 | `MONITOR_HOSTNAME` | _(auto)_ | Hostname shown in notifications |
 
+Invalid values, unknown YAML keys, and duplicate endpoints stop startup with an error.
+
 ## YAML Configuration
 
 ### HTTP/HTTPS
