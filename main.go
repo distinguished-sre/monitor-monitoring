@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -69,7 +70,7 @@ func (e Endpoint) GetIdentifier() string {
 		if e.Address != "" {
 			return fmt.Sprintf("tcp://%s", e.Address)
 		}
-		return fmt.Sprintf("tcp://%s:%d", e.Host, e.Port)
+		return "tcp://" + net.JoinHostPort(e.Host, strconv.Itoa(e.Port))
 	default:
 		return e.URL
 	}
@@ -192,16 +193,23 @@ func loadConfig() (*Config, error) {
 			fieldVal.SetString(envVal)
 		case reflect.Int, reflect.Int64:
 			if field.Type == reflect.TypeOf(time.Duration(0)) {
-				if d, err := time.ParseDuration(envVal); err == nil {
-					fieldVal.SetInt(int64(d))
+				d, err := time.ParseDuration(envVal)
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", envKey, err)
 				}
+				fieldVal.SetInt(int64(d))
 			} else {
-				var n int
-				if _, err := fmt.Sscanf(envVal, "%d", &n); err == nil && n > 0 {
-					fieldVal.SetInt(int64(n))
+				n, err := strconv.ParseInt(envVal, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", envKey, err)
 				}
+				fieldVal.SetInt(n)
 			}
 		}
+	}
+
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 
 	if cfg.Hostname == "" {
@@ -221,12 +229,50 @@ func loadConfig() (*Config, error) {
 	var yamlCfg struct {
 		Endpoints []Endpoint `yaml:"endpoints"`
 	}
-	if err := yaml.Unmarshal(data, &yamlCfg); err != nil {
-		return nil, err
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&yamlCfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: %w", cfg.ConfigPath, err)
 	}
 	cfg.Endpoints = yamlCfg.Endpoints
 
 	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	durations := []struct {
+		name  string
+		value time.Duration
+		min   time.Duration
+	}{
+		{"CHECK_INTERVAL", c.CheckInterval, time.Millisecond},
+		{"REQUEST_TIMEOUT", c.RequestTimeout, time.Millisecond},
+		{"RETRY_DELAY", c.RetryDelay, 0},
+		{"NOTIFY_BATCH_WINDOW", c.NotifyBatchWindow, 0},
+		{"DNS_TIMEOUT", c.DNSTimeout, time.Millisecond},
+		{"TCP_TIMEOUT", c.TCPTimeout, time.Millisecond},
+	}
+	for _, d := range durations {
+		if d.value < d.min {
+			return fmt.Errorf("%s must be at least %s", d.name, d.min)
+		}
+	}
+
+	ints := []struct {
+		name  string
+		value int64
+	}{
+		{"FAILURE_THRESHOLD", int64(c.FailureThreshold)},
+		{"MAX_BATCH_SIZE", int64(c.MaxBatchSize)},
+		{"MAX_CONCURRENT_CHECKS", int64(c.MaxConcurrentChecks)},
+		{"MAX_RESPONSE_BODY_SIZE", c.MaxResponseBodySize},
+	}
+	for _, i := range ints {
+		if i.value < 1 {
+			return fmt.Errorf("%s must be positive", i.name)
+		}
+	}
+	return nil
 }
 
 func validateEndpoint(ep *Endpoint) error {
@@ -426,11 +472,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	seen := make(map[string]struct{}, len(cfg.Endpoints))
 	for i := range cfg.Endpoints {
 		if err := validateEndpoint(&cfg.Endpoints[i]); err != nil {
 			slog.Error("endpoint validation failed", "index", i, "error", err)
 			os.Exit(1)
 		}
+		id := cfg.Endpoints[i].GetIdentifier()
+		if _, dup := seen[id]; dup {
+			slog.Error("duplicate endpoint", "index", i, "endpoint", id)
+			os.Exit(1)
+		}
+		seen[id] = struct{}{}
 	}
 
 	slog.Info("configuration loaded",
