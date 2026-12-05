@@ -656,6 +656,10 @@ func (m *Monitor) checkService(ctx context.Context, ep Endpoint) {
 		success = m.performCheck(ctx, ep)
 	}
 
+	// A check interrupted by shutdown says nothing about the endpoint.
+	if !success && ctx.Err() != nil {
+		return
+	}
 	m.updateState(ep.GetIdentifier(), success)
 }
 
@@ -896,7 +900,7 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 		sb.WriteString("*Services DOWN:*\n")
 		for _, e := range downServices {
 			sb.WriteString("- `")
-			sb.WriteString(e.endpoint)
+			sb.WriteString(strings.ReplaceAll(e.endpoint, "`", "'"))
 			sb.WriteString("`\n  Failed at: ")
 			sb.WriteString(e.failTime.Format("2006-01-02 15:04:05"))
 			sb.WriteString("\n")
@@ -911,7 +915,7 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 		for _, e := range upServices {
 			duration := e.timestamp.Sub(e.failTime).Round(time.Second)
 			sb.WriteString("- `")
-			sb.WriteString(e.endpoint)
+			sb.WriteString(strings.ReplaceAll(e.endpoint, "`", "'"))
 			sb.WriteString("`\n  Downtime: ")
 			sb.WriteString(duration.String())
 			sb.WriteString("\n")
