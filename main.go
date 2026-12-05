@@ -745,6 +745,17 @@ func (m *Monitor) checkHTTP(ctx context.Context, ep Endpoint) bool {
 	return resp.StatusCode == expectedStatus
 }
 
+func (m *Monitor) enqueue(event *NotifyEvent) {
+	select {
+	case m.notifyQueue <- event:
+	case <-m.shutdown:
+		notifyEventPool.Put(event)
+	default:
+		slog.Warn("notification queue full, event dropped", "endpoint", event.endpoint, "down", event.isDown)
+		notifyEventPool.Put(event)
+	}
+}
+
 func (m *Monitor) updateState(identifier string, success bool) {
 	val, ok := m.states.Load(identifier)
 	if !ok {
@@ -765,13 +776,7 @@ func (m *Monitor) updateState(identifier string, success bool) {
 			event.timestamp = now
 			event.failTime = state.firstFailTime
 
-			select {
-			case m.notifyQueue <- event:
-			case <-m.shutdown:
-				notifyEventPool.Put(event)
-			default:
-				notifyEventPool.Put(event)
-			}
+			m.enqueue(event)
 			state.isDown = false
 			state.consecutiveFails = 0
 			state.firstFailTime = time.Time{}
@@ -793,13 +798,7 @@ func (m *Monitor) updateState(identifier string, success bool) {
 			event.timestamp = now
 			event.failTime = state.firstFailTime
 
-			select {
-			case m.notifyQueue <- event:
-			case <-m.shutdown:
-				notifyEventPool.Put(event)
-			default:
-				notifyEventPool.Put(event)
-			}
+			m.enqueue(event)
 		}
 	}
 }
@@ -886,7 +885,7 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 		}
 		sb.WriteString("*Services RECOVERED:*\n")
 		for _, e := range upServices {
-			duration := time.Since(e.failTime).Round(time.Second)
+			duration := e.timestamp.Sub(e.failTime).Round(time.Second)
 			sb.WriteString("- ")
 			sb.WriteString(e.endpoint)
 			sb.WriteString("\n  Downtime: ")
