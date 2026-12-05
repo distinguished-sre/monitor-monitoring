@@ -303,6 +303,9 @@ func validateEndpoint(ep *Endpoint) error {
 		if ep.Method != "" {
 			ep.Method = strings.ToUpper(ep.Method)
 		}
+		if ep.ExpectedStatus != 0 && (ep.ExpectedStatus < 100 || ep.ExpectedStatus > 599) {
+			return errors.New("invalid expected_status")
+		}
 
 	case "dns":
 		if ep.Host == "" || ep.RecordType == "" {
@@ -319,7 +322,9 @@ func validateEndpoint(ep *Endpoint) error {
 			if ep.Host == "" || ep.Port <= 0 || ep.Port > 65535 {
 				return errors.New("valid address or host:port required")
 			}
-			ep.Address = fmt.Sprintf("%s:%d", ep.Host, ep.Port)
+			ep.Address = net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
+		} else if host, port, err := net.SplitHostPort(ep.Address); err != nil || host == "" || port == "" {
+			return errors.New("address must be host:port")
 		}
 
 	default:
