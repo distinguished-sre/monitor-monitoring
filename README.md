@@ -1,4 +1,4 @@
-# Monitor Monitoring ![Stars](https://img.shields.io/github/stars/ML-ZoneReaper/monitor-monitoring?style=flat) [![Go Report Card](https://goreportcard.com/badge/github.com/ML-ZoneReaper/monitor-monitoring)](https://goreportcard.com/report/github.com/ML-ZoneReaper/monitor-monitoring) ![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/ML-ZoneReaper/monitor-monitoring?sort=semver) ![GitHub go.mod Go version](https://img.shields.io/github/go-mod/go-version/ML-ZoneReaper/monitor-monitoring) ![License](https://img.shields.io/github/license/ML-ZoneReaper/monitor-monitoring)
+# Monitor Monitoring ![Stars](https://img.shields.io/github/stars/distinguished-sre/monitor-monitoring?style=flat) [![Go Report Card](https://goreportcard.com/badge/github.com/distinguished-sre/monitor-monitoring)](https://goreportcard.com/report/github.com/distinguished-sre/monitor-monitoring) ![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/distinguished-sre/monitor-monitoring?sort=semver) ![GitHub go.mod Go version](https://img.shields.io/github/go-mod/go-version/distinguished-sre/monitor-monitoring) ![License](https://img.shields.io/github/license/distinguished-sre/monitor-monitoring)
 
 Lightweight monitoring tool. Checks HTTP/HTTPS endpoints, DNS records, and TCP ports. Sends alerts via Telegram, Slack, Discord, or Mattermost.
 
@@ -14,7 +14,7 @@ Lightweight monitoring tool. Checks HTTP/HTTPS endpoints, DNS records, and TCP p
 ## Quick Start
 
 ```bash
-git clone https://github.com/ML-ZoneReaper/monitor-monitoring.git
+git clone https://github.com/distinguished-sre/monitor-monitoring.git
 cd monitor-monitoring
 CGO_ENABLED=0 go build -ldflags="-s -w" -o monitor-monitoring .
 ```
