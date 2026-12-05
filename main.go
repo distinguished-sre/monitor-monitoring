@@ -124,13 +124,13 @@ func (w *WebhookNotifier) Send(ctx context.Context, message string) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := w.httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -149,6 +149,16 @@ func (w *WebhookNotifier) Send(ctx context.Context, message string) error {
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// redactURLError drops the request URL from *url.Error, since webhook URLs
+// and the Telegram bot token embedded in the URL are secrets.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
 }
 
 func (w *WebhookNotifier) Name() string { return w.name }
@@ -684,16 +694,21 @@ func (m *Monitor) checkDNS(ctx context.Context, ep Endpoint) bool {
 		}
 	}
 
-	if ep.Expected != "" {
-		for _, record := range recordsBuf {
-			if record == ep.Expected {
+	return ep.Expected == "" || dnsRecordMatches(recordsBuf, ep.Expected)
+}
+
+func dnsRecordMatches(records []string, expected string) bool {
+	expectedIP := net.ParseIP(expected)
+	for _, record := range records {
+		if expectedIP != nil {
+			if ip := net.ParseIP(record); ip != nil && ip.Equal(expectedIP) {
 				return true
 			}
+		} else if strings.EqualFold(record, expected) {
+			return true
 		}
-		return false
 	}
-
-	return true
+	return false
 }
 
 func (m *Monitor) checkTCP(ctx context.Context, ep Endpoint) bool {
@@ -722,6 +737,10 @@ func (m *Monitor) checkHTTP(ctx context.Context, ep Endpoint) bool {
 	}
 
 	for k, v := range ep.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 
@@ -871,9 +890,9 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 	if len(downServices) > 0 {
 		sb.WriteString("*Services DOWN:*\n")
 		for _, e := range downServices {
-			sb.WriteString("- ")
+			sb.WriteString("- `")
 			sb.WriteString(e.endpoint)
-			sb.WriteString("\n  Failed at: ")
+			sb.WriteString("`\n  Failed at: ")
 			sb.WriteString(e.failTime.Format("2006-01-02 15:04:05"))
 			sb.WriteString("\n")
 		}
@@ -886,9 +905,9 @@ func (m *Monitor) sendBatchNotification(ctx context.Context, events []NotifyEven
 		sb.WriteString("*Services RECOVERED:*\n")
 		for _, e := range upServices {
 			duration := e.timestamp.Sub(e.failTime).Round(time.Second)
-			sb.WriteString("- ")
+			sb.WriteString("- `")
 			sb.WriteString(e.endpoint)
-			sb.WriteString("\n  Downtime: ")
+			sb.WriteString("`\n  Downtime: ")
 			sb.WriteString(duration.String())
 			sb.WriteString("\n")
 		}
