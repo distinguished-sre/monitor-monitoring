@@ -543,7 +543,7 @@ func main() {
 	go monitor.sendLifecycleNotification(ctx, notifiers, true)
 
 	monitor.wg.Add(1)
-	go monitor.notificationWorker(ctx, notifiers)
+	go monitor.notificationWorker(context.WithoutCancel(ctx), notifiers)
 
 	ticker := time.NewTicker(cfg.CheckInterval)
 	defer ticker.Stop()
@@ -628,7 +628,16 @@ func (m *Monitor) checkService(ctx context.Context, ep Endpoint) {
 			return
 		default:
 		}
-		time.Sleep(m.config.RetryDelay)
+		retryTimer := time.NewTimer(m.config.RetryDelay)
+		select {
+		case <-retryTimer.C:
+		case <-ctx.Done():
+			retryTimer.Stop()
+			return
+		case <-m.shutdown:
+			retryTimer.Stop()
+			return
+		}
 		success = m.performCheck(ctx, ep)
 	}
 
@@ -835,10 +844,6 @@ func (m *Monitor) notificationWorker(ctx context.Context, notifiers []Notifier) 
 
 		case <-timer.C:
 			flush()
-
-		case <-ctx.Done():
-			flush()
-			return
 		}
 	}
 }
